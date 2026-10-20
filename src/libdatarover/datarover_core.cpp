@@ -734,19 +734,19 @@ std::string pty_slave_path(device_slot_interface *slot, device_t *card)
 	return pty->slave_name();
 }
 
-// Bounded write: the emulation thread drains the PTY master continuously, so
-// this normally completes at once; the deadline only bites when the guest is
-// not listening (wrong screen), turning a hang into a reported failure.
+// Bound inactivity, not total transfer time. Large packages take minutes at
+// the guest UART rate; every successful write proves the transfer is live.
 bool write_all_fd(int fd, const uint8_t *data, size_t len)
 {
 	size_t off = 0;
-	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+	auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
 	while (off < len)
 	{
 		ssize_t n = ::write(fd, data + off, len - off);
 		if (n > 0)
 		{
 			off += static_cast<size_t>(n);
+			deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
 			continue;
 		}
 		if (n < 0 && errno != EINTR && errno != EAGAIN)
@@ -1451,7 +1451,7 @@ struct fd_link : pclink_link
 
 // In-process channel: the guest UART drains it from the emulation thread.
 // Writes are nonblocking and can accept a partial buffer, so a full queue is
-// retried until the deadline rather than treated as a device failure.
+// retried until ten seconds without progress, rather than ten seconds total.
 struct channel_link : pclink_link
 {
 	explicit channel_link(std::shared_ptr<rs232_host_channel> ch) : m_channel(std::move(ch)) {}
@@ -1471,13 +1471,14 @@ struct channel_link : pclink_link
 	bool write_all(const uint8_t *data, size_t len) override
 	{
 		size_t off = 0;
-		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+		auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
 		while (off < len)
 		{
 			const size_t n = m_channel->host_write(data + off, len - off);
 			if (n)
 			{
 				off += n;
+				deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
 				continue;
 			}
 			if (!m_channel->is_open() || std::chrono::steady_clock::now() >= deadline)
@@ -1608,8 +1609,16 @@ int datarover_install_package_named(void *machine, const uint8_t *data, size_t l
 	std::vector<uint8_t> stream_in(len + 4, 0);
 	std::memcpy(stream_in.data(), data, len);
 	std::vector<uint8_t> stream = pclink_encode_crc_stream(stream_in.data(), stream_in.size());
-	if (!link->write_all(stream.data(), stream.size()))
-		return fail();
+	// Publish progress as the guest drains the bounded serial queue. Keeping
+	// writes small also lets the UI follow a multi-minute browser transfer.
+	for (size_t offset = 0; offset < stream.size();)
+	{
+		const size_t count = std::min<size_t>(4096, stream.size() - offset);
+		if (!link->write_all(stream.data() + offset, count))
+			return fail();
+		offset += count;
+		core->install_progress.store(30 + int(60 * offset / stream.size()));
+	}
 	core->install_progress.store(90);
 	std::vector<uint8_t> ping = pclink_encode_packet(kPing, nullptr, 0);
 	std::vector<uint8_t> pong = pclink_encode_packet(kPong, nullptr, 0);
