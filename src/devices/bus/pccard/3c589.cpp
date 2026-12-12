@@ -66,6 +66,8 @@ void etherlink_iii_pccard_device::device_start()
 	save_item(NAME(m_eeprom));
 	save_item(NAME(m_transmit_data));
 	save_item(NAME(m_receive_data));
+	save_item(NAME(m_transmit_count));
+	save_item(NAME(m_receive_length));
 	save_item(NAME(m_transmit_length));
 	save_item(NAME(m_transmit_header_words));
 	save_item(NAME(m_receive_position));
@@ -103,8 +105,8 @@ void etherlink_iii_pccard_device::device_reset()
 	m_eeprom[2] = 0x3456;
 	m_eeprom[3] = 0x9058; // 3C589-TP/COMBO product ID
 	m_eeprom[7] = 0x6d50; // 3Com manufacturer ID
-	m_transmit_data.clear();
-	m_receive_data.clear();
+	m_transmit_count = 0;
+	m_receive_length = 0;
 	m_transmit_length = 0;
 	m_transmit_header_words = 0;
 	m_receive_position = 0;
@@ -183,7 +185,7 @@ void etherlink_iii_pccard_device::execute_command(u16 command)
 		m_transmitter_enabled = false;
 		break;
 	case 11: // TxReset
-		m_transmit_data.clear();
+		m_transmit_count = 0;
 		m_transmit_length = 0;
 		m_transmit_header_words = 0;
 		m_transmit_status = 0;
@@ -264,13 +266,7 @@ u16 etherlink_iii_pccard_device::register_r(u8 offset, u16 mem_mask)
 			// PIO reads advance only the byte lanes the host accessed.
 			return fifo_r(mem_mask);
 		case 0x08:
-			return m_receive_data.empty()
-					? 0x8000
-					: u16((m_receive_data.size()
-							- std::min<std::size_t>(
-									m_receive_position,
-									m_receive_data.size()))
-							& 0x07ff);
+			return m_receive_length ? (m_receive_length - m_receive_position) : 0x8000;
 		case 0x0a:
 			return u16(m_transmit_status) << 8; // timer is low byte
 		case 0x0c:
@@ -384,9 +380,9 @@ void etherlink_iii_pccard_device::register_w(u8 offset, u16 data, u16 mem_mask)
 u16 etherlink_iii_pccard_device::fifo_r(u16 mem_mask)
 {
 	u16 result = 0;
-	if ((mem_mask & 0x00ff) && (m_receive_position < m_receive_data.size()))
+	if ((mem_mask & 0x00ff) && (m_receive_position < m_receive_length))
 		result |= m_receive_data[m_receive_position++];
-	if ((mem_mask & 0xff00) && (m_receive_position < m_receive_data.size()))
+	if ((mem_mask & 0xff00) && (m_receive_position < m_receive_length))
 		result |= u16(m_receive_data[m_receive_position++]) << 8;
 	return result;
 }
@@ -415,8 +411,8 @@ void etherlink_iii_pccard_device::fifo_w(u16 data, u16 mem_mask)
 			++m_transmit_header_words;
 			return;
 		}
-		m_transmit_data.push_back(value);
-		if (m_transmit_data.size() >= ((m_transmit_length + 3) & ~3U))
+		m_transmit_data[m_transmit_count++] = value;
+		if (m_transmit_count >= ((m_transmit_length + 3) & ~3U))
 			finish_transmit();
 	};
 
@@ -430,11 +426,11 @@ void etherlink_iii_pccard_device::fifo_w(u16 data, u16 mem_mask)
 void etherlink_iii_pccard_device::finish_transmit()
 {
 	bool const transmitted = m_transmitter_enabled && m_transmit_length
-			&& (m_transmit_length <= m_transmit_data.size());
+			&& (m_transmit_length <= m_transmit_count);
 	if (transmitted)
 		send(m_transmit_data.data(), m_transmit_length);
 
-	m_transmit_data.clear();
+	m_transmit_count = 0;
 	m_transmit_length = 0;
 	m_transmit_header_words = 0;
 	if (transmitted && m_transmit_interrupt)
@@ -468,12 +464,12 @@ bool etherlink_iii_pccard_device::receive_filter_accepts(
 
 int etherlink_iii_pccard_device::recv_start_cb(u8 *buf, int length)
 {
-	if (!m_receive_data.empty()
-			|| !receive_filter_accepts(buf, length)
-			|| (length > 0x07ff))
+	if (m_receive_length || (length <= 0) || (length > 0x07ff)
+			|| !receive_filter_accepts(buf, length))
 		return 0;
 
-	m_receive_data.assign(buf, buf + length);
+	std::copy_n(buf, length, m_receive_data.begin());
+	m_receive_length = length;
 	m_receive_position = 0;
 	return length;
 }
@@ -481,7 +477,7 @@ int etherlink_iii_pccard_device::recv_start_cb(u8 *buf, int length)
 
 void etherlink_iii_pccard_device::recv_complete_cb(int result)
 {
-	if (!result || m_receive_data.empty())
+	if (!result || !m_receive_length)
 		return;
 
 	m_pending |= RX_COMPLETE;
@@ -491,7 +487,7 @@ void etherlink_iii_pccard_device::recv_complete_cb(int result)
 
 void etherlink_iii_pccard_device::discard_receive()
 {
-	m_receive_data.clear();
+	m_receive_length = 0;
 	m_receive_position = 0;
 	m_pending &= ~(RX_COMPLETE | RX_EARLY);
 	update_irq();

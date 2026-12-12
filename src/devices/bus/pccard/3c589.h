@@ -9,7 +9,6 @@
 #include "dinetwork.h"
 
 #include <array>
-#include <vector>
 
 
 class etherlink_iii_pccard_device :
@@ -84,8 +83,12 @@ private:
 	u16 m_transmit_start = 0;
 	std::array<u8, 6> m_station_address{};
 	std::array<u16, 64> m_eeprom{};
-	std::vector<u8> m_transmit_data;
-	std::vector<u8> m_receive_data;
+	// Save states need stable storage. The 11-bit frame length can
+	// consume 2048 bytes after rounding a transmit frame to a dword.
+	std::array<u8, 0x800> m_transmit_data{};
+	std::array<u8, 0x800> m_receive_data{};
+	u16 m_transmit_count = 0;
+	u16 m_receive_length = 0;
 	u16 m_transmit_length = 0;
 	u16 m_transmit_header_words = 0;
 	u16 m_receive_position = 0;
