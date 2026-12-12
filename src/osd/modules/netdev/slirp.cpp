@@ -46,6 +46,13 @@ uint16_t slirp_http_redirect_port() { return s_http_redirect_port.load(); }
 
 namespace {
 
+// Before SlirpConfig v6 (including Ubuntu 24.04's libslirp 4.7),
+// polling used POSIX file descriptors and ssize_t directly.
+#if SLIRP_CONFIG_VERSION_MAX < 6
+using slirp_os_socket = int;
+using slirp_ssize_t = ssize_t;
+#endif
+
 constexpr unsigned ETHERNET_MIN_FRAME_NO_FCS = 60;
 constexpr unsigned MAX_QUEUED_FRAMES = 64;
 
@@ -143,9 +150,14 @@ netdev_slirp::netdev_slirp(network_handler &handler)
 	m_callbacks.timer_free = &netdev_slirp::timer_free;
 	m_callbacks.timer_mod = &netdev_slirp::timer_mod;
 	m_callbacks.notify = &netdev_slirp::notify;
+#if SLIRP_CONFIG_VERSION_MAX >= 6
 	m_callbacks.register_poll_socket = &netdev_slirp::register_poll_socket;
 	m_callbacks.unregister_poll_socket =
 			&netdev_slirp::unregister_poll_socket;
+#else
+	m_callbacks.register_poll_fd = &netdev_slirp::register_poll_socket;
+	m_callbacks.unregister_poll_fd = &netdev_slirp::unregister_poll_socket;
+#endif
 
 	m_slirp = slirp_new(&config, &m_callbacks, this);
 #if defined(SLIRP_HAS_HTTP_REDIRECT)
@@ -320,7 +332,11 @@ void netdev_slirp::pump()
 	pump_timers();
 	m_pollfds.clear();
 	u32 timeout = 0;
+#if SLIRP_CONFIG_VERSION_MAX >= 6
 	slirp_pollfds_fill_socket(m_slirp, &timeout, &netdev_slirp::add_poll, this);
+#else
+	slirp_pollfds_fill(m_slirp, &timeout, &netdev_slirp::add_poll, this);
+#endif
 	int const result = ::poll(m_pollfds.data(), m_pollfds.size(), 0);
 	slirp_pollfds_poll(
 			m_slirp,
